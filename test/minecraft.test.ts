@@ -325,6 +325,18 @@ describe("java status", () => {
     expect(fake.connections()).toBe(3)
   })
 
+  test("a request in progress is shared past statusTTL, expired statuses are dropped", async () => {
+    const slow = await javaServer(STATUS, (s, d) => setTimeout(() => s.write(d), 400))
+    const t = setup({ statusTTL: 200 })
+    const first = t.exec(`$mcStatus[127.0.0.1:${slow.port}]`)
+    await Bun.sleep(250)
+    await Promise.all([first, t.exec(`$mcStatus[127.0.0.1:${slow.port}]`)])
+    expect(slow.connections()).toBe(1)
+    const fast = await javaServer()
+    await t.exec(`$mcStatus[127.0.0.1:${fast.port}]`)
+    expect((t.mc as unknown as { status: { map: Map<string, unknown> } }).status.map.size).toBe(1)
+  })
+
   test("bad addresses are errors", async () => {
     const t = setup()
     await expect(t.exec("$mcStatus[bad host!]")).rejects.toThrow(/not a server address/)
@@ -356,8 +368,16 @@ describe("bedrock and query", () => {
     const reply = bedrockReply("MCPE;Lossy;712;1.21.40;0;10;1;w;Survival;1;")
     const port = await udpServer((msg) => (++n === 1 ? undefined : reply(msg)))
     const t = setup()
-    expect(await t.exec(`$mcBedrockStatus[127.0.0.1:${port};motd.text]`)).toBe("Lossy")
+    const status = await json(t.exec(`$mcBedrockStatus[127.0.0.1:${port}]`))
+    expect(status.motd.text).toBe("Lossy")
+    expect(status.latency).toBeLessThan(500)
     expect(n).toBeGreaterThanOrEqual(2)
+  })
+
+  test("an IPv4-mapped IPv6 address gets its UDP answer", async () => {
+    const port = await udpServer(bedrockReply("MCPE;Mapped;712;1.21.40;0;10;1;w;Survival;1;"))
+    const t = setup({ timeout: 1500 })
+    expect(await t.exec(`$mcBedrockStatus[[::ffff:127.0.0.1]:${port};motd.text]`)).toBe("Mapped")
   })
 
   test("Query reads the full stat", async () => {
@@ -430,6 +450,12 @@ describe("rcon", () => {
     expect(fake.commands).toEqual([])
     await expect(setup().exec("$mcRcon[;list]")).rejects.toThrow(/no server has rcon/)
   })
+
+  test("an answer over 1 MiB is an error", async () => {
+    const fake = await rconServer("pw", () => "x".repeat(3 * 1024 * 1024))
+    const t = setup({ servers: { main: { host: "127.0.0.1", rcon: { port: fake.port, password: "pw" } } } })
+    await expect(t.exec("$mcRcon[main;dump]")).rejects.toThrow(/over 1048576 bytes/)
+  })
 })
 
 describe("sandbox", () => {
@@ -442,6 +468,12 @@ describe("sandbox", () => {
       "$mcBedrockStatus[[::1]:19132]",
       "$mcQuery[10.0.0.5]",
       "$mcOnline[192.168.1.10:25565]",
+      "$mcStatus[[::ffff:127.0.0.1]:25565]",
+      "$mcStatus[[::ffff:7f00:1]]",
+      "$mcBedrockStatus[::127.0.0.1]",
+      "$mcQuery[[64:ff9b::a00:1]]",
+      "$mcStatus[[fe80::1%25eth0]]",
+      "$mcStatus[localhost.:25565]",
     ])
       await expect(t.sandboxed(code)).rejects.toThrow(/private or local address/)
     expect(fake.connections()).toBe(0)
@@ -572,5 +604,22 @@ describe("watch", () => {
     await t.mc.poll()
     await until(() => t.events.length === 3)
     expect(t.events[2]).toBe("online hub 1")
+  })
+
+  test("a poll still running at destroy emits nothing", async () => {
+    let online = 1
+    const fake = await javaServer({
+      get players() {
+        return { online, max: 10 }
+      },
+    })
+    const t = setup({ statusTTL: 0, servers: { hub: { host: "127.0.0.1", port: fake.port } } })
+    await t.mc.poll()
+    online = 4
+    const polling = t.mc.poll()
+    t.ext.destroy(t.client)
+    await polling
+    await Bun.sleep(50)
+    expect(t.events).toEqual([])
   })
 })

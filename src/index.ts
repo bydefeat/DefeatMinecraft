@@ -13,6 +13,8 @@ import {
   bedrockStatus,
   javaStatus,
   MAX_COMMAND,
+  message,
+  obj,
   parseAddress,
   queryStatus,
   rcon,
@@ -78,11 +80,8 @@ const PORTS: Record<Kind, number> = { java: 25565, bedrock: 19132, query: 25565 
 const NAME = /^\w{1,25}$/
 const UUID = /^[0-9a-f]{32}$/i
 
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const dashed = (id: string) =>
   `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`
-const obj = (v: unknown): Record<string, unknown> =>
-  v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
 const https = (url: unknown) => (typeof url === "string" ? url.replace(/^http:/, "https:") : null)
 
 class Cache<T> {
@@ -95,14 +94,20 @@ class Cache<T> {
 
   get(key: string, load: () => Promise<T>): Promise<T> {
     const now = Date.now()
+    for (const [k, e] of this.map) if (e.at <= now) this.map.delete(k)
     const hit = this.map.get(key)
-    if (hit && hit.at > now) return hit.value
+    if (hit) return hit.value
     const value = load()
     if (this.ttl > 0) {
-      this.map.delete(key)
-      this.map.set(key, { at: now + this.ttl, value })
+      const entry = { at: Number.POSITIVE_INFINITY, value }
+      this.map.set(key, entry)
       if (this.map.size > 1000) this.map.delete(this.map.keys().next().value as string)
-      value.catch(() => this.map.get(key)?.value === value && this.map.delete(key))
+      value.then(
+        () => {
+          entry.at = now + this.ttl
+        },
+        () => this.map.get(key) === entry && this.map.delete(key),
+      )
     }
     return value
   }
@@ -296,6 +301,7 @@ export class Minecraft {
   close(): void {
     clearInterval(this.timer)
     this.timer = undefined
+    this.client = undefined
   }
 
   async poll(): Promise<void> {

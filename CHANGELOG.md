@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1
+
+- Statuses, UUIDs and profiles in progress are shared until they arrive, even past `statusTTL` or `profileTTL`, and expired entries are dropped instead of kept until 1000 newer ones push them out.
+- An `$mcRcon` answer is limited to 1 MiB in all, not only per packet, and going over it is an error instead of a cut answer.
+- The Bedrock and Query `latency` counts from the last packet sent, so a lost ping no longer adds a second.
+- Bedrock and Query on an IPv4-mapped IPv6 address (`[::ffff:1.2.3.4]`) get their answer instead of timing out.
+- A watcher poll still running at `destroy` no longer runs events.
+
 ## 1.0.0
 
 First stable release. Needs `@bydefeat/defeatscript` 1.2.1 or later (a peer dependency).

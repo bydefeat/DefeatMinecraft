@@ -1,6 +1,6 @@
 {
   "name": "@bydefeat/defeat.minecraft",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Minecraft for DefeatScript: Java and Bedrock server status, Query, RCON and player profiles, with no dependencies.",
   "type": "module",
   "license": "LGPL-3.0-or-later",

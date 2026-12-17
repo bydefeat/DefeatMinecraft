@@ -14,7 +14,9 @@ export interface Resolved {
 export const MAX_BYTES = 1024 * 1024
 export const MAX_COMMAND = 1446
 
+export const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const timedOut = () => new Error("timed out")
+const OVER = `the response is over ${MAX_BYTES} bytes`
 
 const race = <T>(p: Promise<T>, signal: AbortSignal): Promise<T> =>
   new Promise<T>((resolve, reject) => {
@@ -94,7 +96,7 @@ class Wire {
     socket.on("data", (d: Buffer) => {
       this.buf = this.buf.length ? Buffer.concat([this.buf, d]) : d
       if (this.buf.length > MAX_BYTES) {
-        fail(new Error(`the response is over ${MAX_BYTES} bytes`))
+        fail(new Error(OVER))
         socket.destroy()
       }
       this.wake()
@@ -110,7 +112,6 @@ class Wire {
 
   async take<T>(parse: (buf: Buffer) => [T, number] | undefined): Promise<T> {
     for (;;) {
-      if (this.error && this.buf.length > MAX_BYTES) throw this.error
       const got = parse(this.buf)
       if (got) {
         this.buf = this.buf.subarray(got[1])
@@ -198,7 +199,7 @@ const STYLES: [string, string][] = [
   ["italic", "o"],
 ]
 
-const obj = (v: unknown): Record<string, unknown> =>
+export const obj = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
 
 const int = (v: unknown): number => {
@@ -309,7 +310,7 @@ export async function javaStatus(
   }
 }
 
-type Ask = <R>(packet: Uint8Array, parse: (msg: Buffer) => R | undefined) => Promise<R>
+type Ask = <R>(packet: Uint8Array, parse: (msg: Buffer) => R | undefined) => Promise<[R, number]>
 
 async function datagrams<T>(
   target: Resolved,
@@ -325,19 +326,23 @@ async function datagrams<T>(
   })
   failed.catch(() => {})
   socket.on("message", (msg, from) => {
-    if (from.port === port && from.address === target.address) deliver(msg)
+    if (from.port === port && canonical(from.address) === target.address) deliver(msg)
   })
   socket.on("error", (e) => fail(e))
   const abort = () => fail(timedOut())
   if (signal.aborted) abort()
   signal.addEventListener("abort", abort, { once: true })
   const ask: Ask = (packet, parse) => {
-    const send = () => socket.send(packet, port, target.address)
+    let sent = 0
+    const send = () => {
+      sent = performance.now()
+      socket.send(packet, port, target.address)
+    }
     const got = new Promise<never>((resolve, reject) => {
       deliver = (msg) => {
         try {
           const r = parse(msg)
-          if (r !== undefined) resolve(r as never)
+          if (r !== undefined) resolve([r, performance.now() - sent] as never)
         } catch (e) {
           reject(e)
         }
@@ -366,8 +371,7 @@ export function bedrockStatus(target: Resolved, port: number, signal: AbortSigna
   MAGIC.copy(ping, 9)
   crypto.getRandomValues(ping.subarray(25))
   return datagrams(target, port, signal, async (ask) => {
-    const started = performance.now()
-    const text = await ask(ping, (msg) =>
+    const [text, rtt] = await ask(ping, (msg) =>
       msg[0] === 0x1c && msg.length >= 35 && msg.subarray(17, 33).equals(MAGIC)
         ? msg.toString("utf8", 35, 35 + msg.readUInt16BE(33))
         : undefined,
@@ -375,7 +379,7 @@ export function bedrockStatus(target: Resolved, port: number, signal: AbortSigna
     const f = text.split(";")
     if (f.length < 6) throw new Error("the Bedrock response is malformed")
     return {
-      latency: Math.round(performance.now() - started),
+      latency: Math.round(rtt),
       edition: f[0] ?? "",
       motd: motd(f[1] ?? ""),
       version: { name: f[3] ?? "", protocol: int(f[2]) },
@@ -400,7 +404,7 @@ export function queryStatus(target: Resolved, port: number, signal: AbortSignal)
   }
   const ours = (msg: Buffer, type: number) => msg.length >= 5 && msg[0] === type && msg.readInt32BE(1) === session
   return datagrams(target, port, signal, async (ask) => {
-    const token = await ask(request(9), (msg) => {
+    const [token] = await ask(request(9), (msg) => {
       if (!ours(msg, 9)) return undefined
       const end = msg.indexOf(0, 5)
       return Number.parseInt(msg.toString("latin1", 5, end < 0 ? msg.length : end), 10)
@@ -408,9 +412,7 @@ export function queryStatus(target: Resolved, port: number, signal: AbortSignal)
     if (!Number.isFinite(token)) throw new Error("the query handshake is malformed")
     const extra = Buffer.alloc(8)
     extra.writeInt32BE(token | 0, 0)
-    const started = performance.now()
-    const msg = await ask(request(0, extra), (m) => (ours(m, 0) ? m : undefined))
-    const latency = Math.round(performance.now() - started)
+    const [msg, rtt] = await ask(request(0, extra), (m) => (ours(m, 0) ? m : undefined))
     let at = 16
     const cstr = () => {
       const end = msg.indexOf(0, at)
@@ -434,7 +436,7 @@ export function queryStatus(target: Resolved, port: number, signal: AbortSignal)
     const plugins = kv.plugins ?? ""
     const colon = plugins.indexOf(":")
     return {
-      latency,
+      latency: Math.round(rtt),
       motd: motd(kv.hostname ?? ""),
       gametype: kv.gametype ?? "",
       version: kv.version ?? "",
@@ -493,11 +495,12 @@ export async function rcon(
       if (p.id === 3) break
       if (p.id !== 2) continue
       out += p.body
+      if (out.length > MAX_BYTES) throw new Error(OVER)
       if (!answered) send(3, 0, "")
       answered = true
     }
   } catch (e) {
-    if (!answered) throw e
+    if (!answered || message(e) === OVER) throw e
   } finally {
     wire.socket.destroy()
   }
