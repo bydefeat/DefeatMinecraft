@@ -68,7 +68,7 @@ await client.login()
 
 ## Servers
 
-A server is either a name from the `servers` option or an address: `play.example.com`, `play.example.com:25566`, `203.0.113.7` or `[2001:db8::1]:19132`. An empty server means the first one in the options of that edition (Query uses the Java ones).
+A server is either a name from the `servers` option or an address: `play.example.com`, `play.example.com:25566`, `mc.example.net` or `pe.example.net:19132`. An empty server means the first one in the options of that edition (Query uses the Java ones).
 
 - Without a port, Java looks up the `_minecraft._tcp` SRV record and then uses 25565. Bedrock uses 19132, Query the server's port.
 - An address from a script is resolved first, and a private or local IP (`127.0.0.1`, `10.x`, `192.168.x`, `::1`, ...) is refused, unless the client has `allowPrivateNetwork`. Servers in the options are yours, so they may be on your own network.
