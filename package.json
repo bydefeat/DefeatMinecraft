@@ -1,0 +1,41 @@
+{
+  "name": "@bydefeat/defeat.minecraft",
+  "version": "1.0.0",
+  "description": "Minecraft for DefeatScript: Java and Bedrock server status, Query, RCON and player profiles, with no dependencies.",
+  "type": "module",
+  "license": "LGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bydefeat/DefeatMinecraft.git"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "COPYING"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc",
+    "lint": "biome check .",
+    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --external @bydefeat/defeatscript && tsc -p tsconfig.build.json",
+    "smoke": "node test/smoke.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@bydefeat/defeatscript": "file:../DefeatScript",
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  },
+  "peerDependencies": {
+    "@bydefeat/defeatscript": "^1.2.1"
+  }
+}

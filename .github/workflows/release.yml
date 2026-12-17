@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+      publish: ${{ steps.version.outputs.publish }}
+      work: ${{ steps.version.outputs.work }}
+      defeatscript: ${{ steps.version.outputs.defeatscript }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: What is left to release?
+        id: version
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          new=true
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" >/dev/null 2>&1 && new=false
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          publish=true
+          npm view "$(node -p 'require("./package.json").name')@$version" version >/dev/null 2>&1 && publish=false
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          if [ "$new" = true ] || [ "$publish" = true ]; then echo "work=true" >> "$GITHUB_OUTPUT"; else echo "work=false" >> "$GITHUB_OUTPUT"; fi
+          tag=$(gh release view --repo bydefeat/DefeatScript --json tagName -q .tagName)
+          echo "defeatscript=$tag" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: plan
+    if: needs.plan.outputs.work == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      defeatscript-ref: ${{ needs.plan.outputs.defeatscript }}
+
+  release:
+    needs: [plan, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Create the tag and the GitHub release
+        if: needs.plan.outputs.new == 'true'
+        run: |
+          v="${{ needs.plan.outputs.version }}"
+          awk -v h="## $v" '$0 == h { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DefeatMinecraft $v" --notes-file "$RUNNER_TEMP/notes.md"
+      - name: Publish to npm
+        if: needs.plan.outputs.publish == 'true'
+        run: |
+          npm install -g npm@latest
+          npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
