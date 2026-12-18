@@ -624,7 +624,7 @@ describe("watch", () => {
   })
 })
 
-const SECRET = "Abc123".repeat(6) + "Ab12"
+const SECRET = `${"Abc123".repeat(6)}Ab12`
 type P = { id: string; name: string }
 const KNOWN: P[] = [
   { id: "069a79f4-44e9-4726-a5be-fca90e38aaf5", name: "Notch" },
