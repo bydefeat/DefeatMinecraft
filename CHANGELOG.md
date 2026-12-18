@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0
+
+- The Minecraft Server Management Protocol of Java Edition 1.21.9 and later, checked against the server jars of 1.21.9 to 26.4.1. A server gets `management: { port, secret, host?, tls? }` in the options, and one WebSocket is shared by every call. The secret is sent in the `Authorization` header and only comes from the options.
+- Reads: `$mcServerState`, `$mcList` (allowlist, bans, operators, every online player), `$mcSetting` and `$mcGamerule`.
+- Writes, all `admin`: `$mcAllow`, `$mcDisallow`, `$mcBan`, `$mcPardon`, `$mcBanIp`, `$mcPardonIp`, `$mcOp`, `$mcDeop`, `$mcKick`, `$mcBroadcast`, `$mcSave`, `$mcStop`, `$mcSetSetting`, `$mcSetGamerule`, and `$mcManage` for any method.
+- Game rules are set as text on 1.21.9 and 1.21.10, and as a boolean or a number from 1.21.11 on, as each server expects. Bans take a duration like `7d`.
+- The protocol's 21 notifications are events, from `playerJoin` and `playerLeave` to `banAdd`, `gameruleChange`, `serverHeartbeat` and the world upgrade events of 26.3. While a client runs, the connection comes back by itself after a restart.
+
 ## 1.0.1
 
 - Statuses, UUIDs and profiles in progress are shared until they arrive, even past `statusTTL` or `profileTTL`, and expired entries are dropped instead of kept until 1000 newer ones push them out.

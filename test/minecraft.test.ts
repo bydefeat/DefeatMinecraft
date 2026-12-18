@@ -623,3 +623,428 @@ describe("watch", () => {
     expect(t.events).toEqual([])
   })
 })
+
+const SECRET = "Abc123".repeat(6) + "Ab12"
+type P = { id: string; name: string }
+const KNOWN: P[] = [
+  { id: "069a79f4-44e9-4726-a5be-fca90e38aaf5", name: "Notch" },
+  { id: "853c80ef-3c37-49fd-aa49-938b674adae6", name: "jeb_" },
+  { id: "00000000-0000-0000-0000-00000000a11c", name: "Alice" },
+]
+
+const managementServer = async (opts: { legacy?: boolean } = {}) => {
+  const calls: { method: string; params?: unknown }[] = []
+  const sockets = new Set<import("bun").ServerWebSocket<unknown>>()
+  const auths: (string | null)[] = []
+  let connections = 0
+  const find = (p: unknown) => {
+    const o = p as { id?: string; name?: string }
+    return KNOWN.find((k) => k.id === o.id || k.name.toLowerCase() === o.name?.toLowerCase())
+  }
+  const state = {
+    allowlist: [] as P[],
+    bans: [] as { player: P; reason?: string; source: string; expires?: string }[],
+    ip_bans: [] as { ip: string; reason?: string; source: string; expires?: string }[],
+    operators: [] as { player: P; permissionLevel: number; bypassesPlayerLimit: boolean }[],
+    players: [KNOWN[2] as P],
+    settings: { motd: "A Minecraft Server", max_players: 20, difficulty: "normal", use_allowlist: false } as Record<
+      string,
+      unknown
+    >,
+    gamerules: [
+      { key: "minecraft:keep_inventory", value: opts.legacy ? "false" : false, type: "boolean" },
+      { key: "minecraft:random_tick_speed", value: opts.legacy ? "3" : 3, type: "integer" },
+    ],
+    silent: false,
+  }
+  const handle = (method: string, params: unknown[] | undefined): [unknown] | [number, string, string?] => {
+    const one = params?.[0]
+    const many = (Array.isArray(one) ? one : []) as Record<string, unknown>[]
+    switch (method) {
+      case "rpc.discover":
+        return [{ openrpc: "1.3.2", info: { title: "Minecraft Server JSON-RPC", version: "3.1.0" }, methods: [] }]
+      case "minecraft:server/status":
+        return [{ started: true, players: state.players, version: { name: "26.4.1", protocol: 775 } }]
+      case "minecraft:players":
+        return [state.players]
+      case "minecraft:allowlist":
+      case "minecraft:bans":
+      case "minecraft:ip_bans":
+      case "minecraft:operators":
+        return [state[method.slice(10) as "allowlist"]]
+      case "minecraft:allowlist/add":
+        for (const p of many.map(find)) if (p && !state.allowlist.includes(p)) state.allowlist.push(p)
+        return [state.allowlist]
+      case "minecraft:allowlist/remove":
+        state.allowlist = state.allowlist.filter((p) => !many.some((m) => find(m) === p))
+        return [state.allowlist]
+      case "minecraft:bans/add":
+        for (const b of many) {
+          const p = find(b.player)
+          if (p) state.bans.push({ source: "Management server", ...b, player: p })
+        }
+        return [state.bans]
+      case "minecraft:bans/remove":
+        state.bans = state.bans.filter((b) => !many.some((m) => find(m) === b.player))
+        return [state.bans]
+      case "minecraft:ip_bans/add":
+        for (const b of many) {
+          const ip = b.ip ?? (find(b.player) && state.players.includes(find(b.player) as P) ? "10.0.0.7" : undefined)
+          if (typeof ip === "string") state.ip_bans.push({ source: "Management server", ...b, ip } as never)
+        }
+        return [state.ip_bans]
+      case "minecraft:ip_bans/remove":
+        state.ip_bans = state.ip_bans.filter((b) => !(one as string[]).includes(b.ip))
+        return [state.ip_bans]
+      case "minecraft:operators/add":
+        for (const o of many) {
+          const p = find(o.player)
+          if (p)
+            state.operators.push({
+              player: p,
+              permissionLevel: (o.permissionLevel as number) ?? 4,
+              bypassesPlayerLimit: (o.bypassesPlayerLimit as boolean) ?? false,
+            })
+        }
+        return [state.operators]
+      case "minecraft:operators/remove":
+        state.operators = state.operators.filter((o) => !many.some((m) => find(m) === o.player))
+        return [state.operators]
+      case "minecraft:players/kick": {
+        const kicked = many.map((k) => find(k.player)).filter((p) => p && state.players.includes(p)) as P[]
+        state.players = state.players.filter((p) => !kicked.includes(p))
+        return [kicked]
+      }
+      case "minecraft:server/save":
+      case "minecraft:server/stop":
+      case "minecraft:server/system_message":
+        return [true]
+      case "minecraft:gamerules":
+        return [state.gamerules]
+      case "minecraft:gamerules/update": {
+        const u = one as { key: string; value: unknown }
+        const r = state.gamerules.find((g) => g.key === u.key)
+        if (!r || (opts.legacy ? typeof u.value !== "string" : typeof u.value === "string"))
+          return [-32602, "Invalid params", `Invalid parameter invocation ${method}`]
+        r.value = u.value as never
+        return [r]
+      }
+      case "minecraft:slow":
+        return [0, "slow"]
+    }
+    const setting = /^minecraft:serversettings\/(\w+?)(\/set)?$/.exec(method)
+    if (setting?.[1] && setting[1] in state.settings) {
+      if (setting[2]) state.settings[setting[1]] = one
+      return [state.settings[setting[1]]]
+    }
+    return [-32601, "Method not found"]
+  }
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, srv) {
+      auths.push(req.headers.get("authorization"))
+      if (req.headers.get("authorization") !== `Bearer ${SECRET}`)
+        return new Response('{"error":"Invalid API key"}', { status: 401 })
+      connections++
+      return srv.upgrade(req) ? undefined : new Response("upgrade", { status: 400 })
+    },
+    websocket: {
+      open: (ws) => void sockets.add(ws),
+      close: (ws) => void sockets.delete(ws),
+      message(ws, raw) {
+        const m = JSON.parse(String(raw))
+        calls.push(m.params === undefined ? { method: m.method } : { method: m.method, params: m.params })
+        if (state.silent) return
+        const out = handle(m.method, m.params)
+        if (out.length === 1) ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: out[0] }))
+        else if (out[1] !== "slow")
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: out[0], message: out[1], data: out[2] } }))
+      },
+    },
+  })
+  const notify = (method: string, param?: unknown) => {
+    const body = { jsonrpc: "2.0", method: `minecraft:notification/${method}`, id: null }
+    for (const ws of sockets) ws.send(JSON.stringify(param === undefined ? body : { ...body, params: [param] }))
+  }
+  const stop = () => server.stop(true)
+  cleanups.push(stop)
+  return {
+    port: server.port as number,
+    calls,
+    auths,
+    state,
+    notify,
+    stop,
+    drop: () => {
+      for (const ws of sockets) ws.terminate()
+    },
+    sockets: () => sockets.size,
+    connections: () => connections,
+  }
+}
+
+const managed = (port: number, extra: Partial<MinecraftOptions> = {}, sandbox = false) =>
+  setup(
+    {
+      timeout: 1000,
+      servers: { main: { host: "127.0.0.1", port: 1, management: { port, secret: SECRET } } },
+      ...extra,
+    },
+    { sandbox },
+  )
+
+describe("management protocol", () => {
+  test("reads state, lists and settings over one authenticated connection", async () => {
+    const fake = await managementServer()
+    const t = managed(fake.port)
+    expect(await t.exec("$mcServerState[;version.name]")).toBe("26.4.1")
+    expect(await t.exec("$mcServerState[main;started]")).toBe("true")
+    expect(await t.exec("$mcList[main;players;, ]")).toBe("Alice")
+    expect(await t.exec("$mcSetting[main;motd]")).toBe("A Minecraft Server")
+    expect(await t.exec("$mcSetting[;max_players]")).toBe("20")
+    expect(await t.exec("$mcGamerule[main;keepInventory]")).toBe("false")
+    expect(await t.exec("$mcGamerule[main;random_tick_speed]")).toBe("3")
+    expect(await t.exec("$mcGamerule[main;nope]")).toBe("")
+    expect(fake.connections()).toBe(1)
+    expect(new Set(fake.auths)).toEqual(new Set([`Bearer ${SECRET}`]))
+    expect(fake.calls.map((c) => c.method)).toEqual([
+      "minecraft:server/status",
+      "minecraft:server/status",
+      "minecraft:players",
+      "minecraft:serversettings/motd",
+      "minecraft:serversettings/max_players",
+      "minecraft:gamerules",
+      "minecraft:gamerules",
+      "minecraft:gamerules",
+    ])
+    expect(fake.calls.every((c) => c.params === undefined)).toBe(true)
+  })
+
+  test("every write sends the protocol's own parameters", async () => {
+    const fake = await managementServer()
+    const t = managed(fake.port)
+    expect(await t.exec("$mcAllow[main;Notch]")).toBe("true")
+    expect(await t.exec("$mcAllow[main;853c80ef3c3749fdaa49938b674adae6]")).toBe("true")
+    expect(await t.exec("$mcAllow[main;Nobody]")).toBe("false")
+    expect(await t.exec("$mcList[main;allowlist;,]")).toBe("Notch,jeb_")
+    expect(await t.exec("$mcDisallow[main;notch]")).toBe("true")
+    expect(await t.exec("$mcBan[main;jeb_;griefing;7d]")).toBe("true")
+    expect(await t.exec("$mcList[main;bans]")).toBe('["jeb_"]')
+    expect(await t.exec("$mcPardon[main;jeb_]")).toBe("true")
+    expect(await t.exec("$mcBanIp[main;203.0.113.9;spam]")).toBe("true")
+    expect(await t.exec("$mcBanIp[main;Alice]")).toBe("true")
+    expect(await t.exec("$mcPardonIp[main;203.0.113.9]")).toBe("true")
+    expect(await t.exec("$mcOp[main;Notch;2;true]")).toBe("true")
+    expect(await t.exec("$mcDeop[main;Notch]")).toBe("true")
+    expect(await t.exec("$mcKick[main;Alice;Be right back]")).toBe("true")
+    expect(await t.exec("$mcKick[main;Alice]")).toBe("false")
+    expect(await t.exec("$mcBroadcast[main;Restart in 5 minutes]")).toBe("true")
+    expect(await t.exec("$mcBroadcast[main;Hi;true;Notch,jeb_;Alice]")).toBe("true")
+    expect(await t.exec("$mcSave[main;true]")).toBe("true")
+    expect(await t.exec("$mcSetSetting[main;motd;  Welcome!]")).toBe("  Welcome!")
+    expect(await t.exec("$mcSetSetting[main;use_allowlist;on]")).toBe("true")
+    expect(await t.exec("$mcSetSetting[main;max_players;50]")).toBe("50")
+    expect(await t.exec("$mcSetSetting[main;difficulty;Hard]")).toBe("hard")
+    expect(await t.exec("$mcSetGamerule[main;keep_inventory;true]")).toBe("true")
+    expect(await t.exec("$mcSetGamerule[main;randomTickSpeed;10]")).toBe("10")
+    expect(await t.exec("$mcStop[main]")).toBe("true")
+    const sent = Object.fromEntries(fake.calls.filter((c) => c.params !== undefined).map((c) => [c.method, c.params]))
+    const ban = (sent["minecraft:bans/add"] as { expires: string }[][])[0]?.[0] as { expires: string }
+    expect(Date.parse(ban.expires) - Date.now()).toBeGreaterThan(7 * 86_400_000 - 60_000)
+    expect(sent).toEqual({
+      "minecraft:allowlist/add": [[{ name: "Nobody" }]],
+      "minecraft:allowlist/remove": [[{ name: "notch" }]],
+      "minecraft:bans/add": [[{ player: { name: "jeb_" }, reason: "griefing", expires: ban.expires }]],
+      "minecraft:bans/remove": [[{ name: "jeb_" }]],
+      "minecraft:ip_bans/add": [[{ player: { name: "Alice" } }]],
+      "minecraft:ip_bans/remove": [["203.0.113.9"]],
+      "minecraft:operators/add": [[{ player: { name: "Notch" }, permissionLevel: 2, bypassesPlayerLimit: true }]],
+      "minecraft:operators/remove": [[{ name: "Notch" }]],
+      "minecraft:players/kick": [[{ player: { name: "Alice" } }]],
+      "minecraft:server/system_message": [
+        {
+          message: { literal: "Hi" },
+          overlay: true,
+          receivingPlayers: [{ name: "Notch" }, { name: "jeb_" }, { name: "Alice" }],
+        },
+      ],
+      "minecraft:server/save": [true],
+      "minecraft:serversettings/motd/set": ["  Welcome!"],
+      "minecraft:serversettings/use_allowlist/set": [true],
+      "minecraft:serversettings/max_players/set": [50],
+      "minecraft:serversettings/difficulty/set": ["hard"],
+      "minecraft:gamerules/update": [{ key: "minecraft:random_tick_speed", value: 10 }],
+    })
+    const first = (m: string) => fake.calls.find((c) => c.method === m)?.params
+    expect(first("minecraft:allowlist/add")).toEqual([[{ name: "Notch" }]])
+    expect(fake.calls.filter((c) => c.method === "minecraft:allowlist/add")[1]?.params).toEqual([
+      [{ id: "853c80ef-3c37-49fd-aa49-938b674adae6" }],
+    ])
+    expect(first("minecraft:ip_bans/add")).toEqual([[{ ip: "203.0.113.9", reason: "spam" }]])
+    expect(first("minecraft:players/kick")).toEqual([
+      [{ player: { name: "Alice" }, message: { literal: "Be right back" } }],
+    ])
+    expect(first("minecraft:server/system_message")).toEqual([
+      { message: { literal: "Restart in 5 minutes" }, overlay: false },
+    ])
+    expect(first("minecraft:gamerules/update")).toEqual([{ key: "minecraft:keep_inventory", value: true }])
+    expect(fake.calls.find((c) => c.method === "minecraft:server/stop")).toEqual({ method: "minecraft:server/stop" })
+  })
+
+  test("1.21.9 and 1.21.10 game rules are set as text", async () => {
+    const fake = await managementServer({ legacy: true })
+    const t = managed(fake.port)
+    expect(await t.exec("$mcSetGamerule[main;keep_inventory;yes]")).toBe("true")
+    expect(await t.exec("$mcSetGamerule[main;random_tick_speed;5]")).toBe("5")
+    expect(fake.calls.filter((c) => c.method === "minecraft:gamerules/update").map((c) => c.params)).toEqual([
+      [{ key: "minecraft:keep_inventory", value: "true" }],
+      [{ key: "minecraft:random_tick_speed", value: "5" }],
+    ])
+  })
+
+  test("$mcManage calls any method, errors carry the server's message", async () => {
+    const fake = await managementServer()
+    const t = managed(fake.port)
+    expect(await t.exec("$mcManage[main;rpc.discover]")).toContain('"openrpc":"1.3.2"')
+    expect(await t.exec('$mcManage[main;allowlist/add;[{"name":"Notch"}]]')).toContain('"name":"Notch"')
+    expect(await t.exec("$mcManage[main;minecraft:allowlist]")).toContain("Notch")
+    await expect(t.exec("$mcManage[main;nope]")).rejects.toThrow("$mcManage: main: Method not found")
+    await expect(t.exec("$mcManage[main;allowlist/add;{nope]")).rejects.toThrow(/not JSON/)
+    await expect(t.exec("$mcSetGamerule[main;nope;1]")).rejects.toThrow(/no game rule "nope"/)
+    await expect(t.exec("$mcSetGamerule[main;keep_inventory;maybe]")).rejects.toThrow(/true or false/)
+    await expect(t.exec("$mcSetSetting[main;max_players;lots]")).rejects.toThrow(/whole number/)
+    await expect(t.exec("$mcOp[main;Notch;7]")).rejects.toThrow(/level must be 1 to 4/)
+    await expect(t.exec("$mcBan[main;Notch;x;soon]")).rejects.toThrow(/not a duration/)
+    await expect(t.exec("$mcAllow[main;not a name]")).rejects.toThrow(/not a Minecraft username or UUID/)
+    await expect(t.exec("$mcPardonIp[main;Notch]")).rejects.toThrow(/not an IP address/)
+    await expect(t.exec("$mcManage[main;slow]")).rejects.toThrow("$mcManage: main: timed out")
+    expect(() => compile("$mcSetting[main;nope]", t.client.registry)).toThrow()
+    await expect(t.exec("$mcList[other;players]")).rejects.toThrow(/other has no management/)
+    await expect(setup().exec("$mcList[;players]")).rejects.toThrow(/no server has management/)
+  })
+
+  test("a wrong secret, a closed port and a bad secret in the options are clear errors", async () => {
+    const fake = await managementServer()
+    const t = setup({
+      servers: { main: { host: "127.0.0.1", management: { port: fake.port, secret: SECRET.replace("A", "B") } } },
+    })
+    await expect(t.exec("$mcServerState[main]")).rejects.toThrow(
+      /could not connect, check the port, the secret and tls/,
+    )
+    expect(fake.connections()).toBe(0)
+    const closed = await freePort()
+    await expect(managed(closed).exec("$mcServerState")).rejects.toThrow(/main: could not connect/)
+    expect(() =>
+      defeatMinecraft({ servers: { m: { host: "x", management: { port: 25585, secret: "short" } } } }),
+    ).toThrow(/40 letters and digits/)
+    expect(() => defeatMinecraft({ servers: { m: { host: "x", management: { port: 0, secret: SECRET } } } })).toThrow(
+      /management port/,
+    )
+  })
+
+  test("notifications become events, the link comes back after a drop", async () => {
+    const fake = await managementServer()
+    const ext = defeatMinecraft({
+      timeout: 1000,
+      servers: { main: { host: "127.0.0.1", management: { port: fake.port, secret: SECRET } } },
+    })
+    const seen: string[] = []
+    const client = new DefeatClient({
+      token: "t",
+      extensions: [ext],
+      functions: [
+        defineFunction({
+          name: "$record",
+          args: [arg.string()],
+          run: (_ctx, s) => {
+            seen.push(s)
+          },
+        }),
+      ],
+      commands: [
+        { type: "playerJoin", code: "$record[join $event.server $event.player.name]" },
+        { type: "playerLeave", code: "$record[leave $event.player.id]" },
+        { type: "serverHeartbeat", code: "$record[beat $event.status.started]" },
+        { type: "operatorAdd", code: "$record[op $event.operator.player.name $event.operator.permissionLevel]" },
+        { type: "banAdd", code: "$record[ban $event.ban.player.name $event.ban.reason]" },
+        { type: "ipBanRemove", code: "$record[unbanip $event.ip]" },
+        { type: "gameruleChange", code: "$record[rule $event.gamerule.key $event.gamerule.value]" },
+        { type: "serverStopping", code: "$record[stopping $event.server]" },
+        { type: "worldUpgradeProgress", code: "$record[upgrade $event.progress]" },
+      ],
+    })
+    ext.setup?.(client)
+    cleanups.push(() => ext.destroy(client))
+    await until(() => fake.sockets() === 1)
+    fake.notify("players/joined", { id: "x", name: "Notch" })
+    fake.notify("players/left", { id: "069a79f4-44e9-4726-a5be-fca90e38aaf5", name: "Notch" })
+    fake.notify("server/status", { started: true, players: [], version: { name: "26.4.1", protocol: 775 } })
+    fake.notify("operators/added", { player: { name: "jeb_" }, permissionLevel: 4, bypassesPlayerLimit: false })
+    fake.notify("bans/added", { player: { name: "Bob" }, reason: "spam", source: "Server" })
+    fake.notify("ip_bans/removed", "203.0.113.9")
+    fake.notify("gamerules/updated", { key: "minecraft:keep_inventory", value: true, type: "boolean" })
+    fake.notify("world/upgrade_progress", 0.5)
+    fake.notify("unknown/thing", 1)
+    await until(() => seen.length === 8)
+    expect(seen).toEqual([
+      "join main Notch",
+      "leave 069a79f4-44e9-4726-a5be-fca90e38aaf5",
+      "beat true",
+      "op jeb_ 4",
+      "ban Bob spam",
+      "unbanip 203.0.113.9",
+      "rule minecraft:keep_inventory true",
+      "upgrade 0.5",
+    ])
+    fake.drop()
+    await until(() => fake.sockets() === 0)
+    await until(() => fake.sockets() === 1, 5000)
+    expect(fake.connections()).toBe(2)
+    fake.notify("server/stopping")
+    await until(() => seen.length === 9)
+    expect(seen[8]).toBe("stopping main")
+    expect(await ext.minecraft.manage("t", "main", "players")).toEqual([KNOWN[2] as P])
+    expect(fake.connections()).toBe(2)
+  })
+
+  test("calls in progress fail when the server goes away or the client is destroyed", async () => {
+    const fake = await managementServer()
+    const t = managed(fake.port)
+    fake.state.silent = true
+    const pending = t.exec("$mcList[main;players]")
+    await until(() => fake.calls.length === 1)
+    fake.drop()
+    await expect(pending).rejects.toThrow(/connection closed before the answer/)
+    const again = t.exec("$mcList[main;players]")
+    await until(() => fake.calls.length === 2)
+    t.ext.destroy(t.client)
+    await expect(again).rejects.toThrow(/connection was closed/)
+    await Bun.sleep(1200)
+    expect(fake.sockets()).toBe(0)
+  })
+
+  test("reads are allowed under sandbox, writes are admin", () => {
+    const t = setup({}, { sandbox: true })
+    for (const code of [
+      "$mcManage[main;players]",
+      "$mcAllow[main;x]",
+      "$mcDisallow[main;x]",
+      "$mcBan[main;x]",
+      "$mcPardon[main;x]",
+      "$mcBanIp[main;x]",
+      "$mcPardonIp[main;x]",
+      "$mcOp[main;x]",
+      "$mcDeop[main;x]",
+      "$mcKick[main;x]",
+      "$mcBroadcast[main;x]",
+      "$mcSave[main]",
+      "$mcStop[main]",
+      "$mcSetSetting[main;motd;x]",
+      "$mcSetGamerule[main;x;1]",
+    ])
+      expect(() => compile(code, t.client.registry, { sandbox: true })).toThrow(/disabled in sandbox mode/)
+    for (const code of ["$mcServerState", "$mcList[main;bans]", "$mcSetting[main;motd]", "$mcGamerule[main;x]"])
+      expect(() => compile(code, t.client.registry, { sandbox: true })).not.toThrow()
+  })
+})

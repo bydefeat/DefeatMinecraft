@@ -1,3 +1,4 @@
+import { isIP } from "node:net"
 import {
   arg,
   type Ctx,
@@ -9,6 +10,21 @@ import {
   readBody,
   type Value,
 } from "@bydefeat/defeatscript"
+import {
+  expires,
+  flag,
+  int,
+  Link,
+  type ManagementOptions,
+  method,
+  NOTIFICATIONS,
+  player,
+  RpcError,
+  ruleKey,
+  SETTINGS,
+  same,
+  settingValue,
+} from "./management.js"
 import {
   bedrockStatus,
   javaStatus,
@@ -23,6 +39,7 @@ import {
   srv,
 } from "./protocol.js"
 
+export { type ManagementOptions, NOTIFICATIONS, SETTINGS } from "./management.js"
 export { legacy, readVarInt, type Status, strip, varint } from "./protocol.js"
 
 export interface RconOptions {
@@ -37,6 +54,7 @@ export interface ServerOptions {
   edition?: "java" | "bedrock"
   queryPort?: number
   rcon?: RconOptions
+  management?: ManagementOptions
 }
 
 export interface MinecraftOptions {
@@ -69,7 +87,12 @@ interface Target {
   trusted: boolean
 }
 
-export const MINECRAFT_EVENTS = ["serverOnline", "serverOffline", "playerCountChange"]
+export const MINECRAFT_EVENTS = [
+  "serverOnline",
+  "serverOffline",
+  "playerCountChange",
+  ...Object.values(NOTIFICATIONS).map(([event]) => event),
+]
 
 export const MOJANG = {
   names: "https://api.mojang.com/users/profiles/minecraft/",
@@ -134,6 +157,7 @@ export class Minecraft {
   private readonly names: Cache<string | null>
   private readonly profiles: Cache<Profile | null>
   private readonly last = new Map<string, Status>()
+  private readonly links = new Map<string, Link>()
   private timer?: ReturnType<typeof setInterval>
   private polling = false
 
@@ -142,6 +166,13 @@ export class Minecraft {
       if (typeof s?.host !== "string" || !s.host) throw new DefeatError(`DefeatMinecraft: server ${name} needs a host`)
       if (s.rcon && typeof s.rcon.password !== "string")
         throw new DefeatError(`DefeatMinecraft: server ${name} needs an rcon password`)
+      const m = s.management
+      if (m && (!Number.isInteger(m.port) || m.port < 1 || m.port > 65535))
+        throw new DefeatError(`DefeatMinecraft: server ${name} needs a management port from 1 to 65535`)
+      if (m && !/^[a-zA-Z0-9]{40}$/.test(String(m.secret)))
+        throw new DefeatError(
+          `DefeatMinecraft: the management secret of server ${name} must be the 40 letters and digits of management-server-secret`,
+        )
     }
     this.options = options
     this.status = new Cache(options.statusTTL ?? 10_000)
@@ -221,6 +252,44 @@ export class Minecraft {
     }
   }
 
+  private link(fn: string, name: string): [string, Link] {
+    const key = name.trim() || Object.keys(this.servers).find((k) => this.servers[k]?.management)
+    const server = key ? this.server(key) : undefined
+    if (!key || !server?.management)
+      throw new DefeatError(
+        key ? `${fn}: server ${key} has no management in the options` : `${fn}: no server has management`,
+      )
+    let link = this.links.get(key)
+    if (!link) {
+      link = new Link(
+        server.management,
+        parseAddress(server.host, fn).host,
+        () => this.timeout,
+        (m, params) => this.notify(key, m, params),
+      )
+      this.links.set(key, link)
+    }
+    return [key, link]
+  }
+
+  async manage(fn: string, name: string, rpc: string, params?: unknown[]): Promise<Value> {
+    const [key, link] = this.link(fn, name)
+    try {
+      return (await link.call(method(rpc), params)) as Value
+    } catch (e) {
+      throw e instanceof RpcError
+        ? Object.assign(new DefeatError(`${fn}: ${key}: ${e.message}`), { code: e.code })
+        : new DefeatError(`${fn}: ${key}: ${message(e)}`)
+    }
+  }
+
+  private notify(server: string, rpc: string, params: unknown): void {
+    const found = NOTIFICATIONS[rpc]
+    if (!found || !this.client) return
+    const [type, param] = found
+    this.client.emit(type, { event: { server, ...(param ? { [param]: (params ?? null) as Value } : {}) } })
+  }
+
   private async mojang(url: string, fn: string): Promise<Record<string, unknown> | null> {
     let res: Response
     try {
@@ -292,6 +361,8 @@ export class Minecraft {
 
   attach(client: DefeatClient): void {
     this.client = client
+    for (const [name, s] of Object.entries(this.servers))
+      if (s.management) this.link("DefeatMinecraft", name)[1].watch()
     if (!this.options.watch) return
     this.timer = setInterval(() => void this.poll(), Math.max(10_000, this.options.watch))
     ;(this.timer as { unref?: () => void }).unref?.()
@@ -302,6 +373,8 @@ export class Minecraft {
     clearInterval(this.timer)
     this.timer = undefined
     this.client = undefined
+    for (const link of this.links.values()) link.close()
+    this.links.clear()
   }
 
   async poll(): Promise<void> {
@@ -336,6 +409,195 @@ const size = (fn: string, n: number | undefined, fallback: number) => {
   if (!Number.isInteger(s) || s < 8 || s > 512) throw new DefeatError(`${fn}: size must be 8 to 512, got ${s}`)
   return s
 }
+
+const names = (list: unknown, separator?: string): Value => {
+  const out = Array.isArray(list)
+    ? list.map((e) => {
+        const o = obj(e)
+        return String(obj(o.player).name ?? o.name ?? "")
+      })
+    : []
+  return separator === undefined ? out : out.join(separator)
+}
+
+const listed = (list: unknown, p: { id: string } | { name: string }) =>
+  Array.isArray(list) && list.some((e) => same(obj(e).player ?? e, p))
+
+const rule = (rules: unknown, key: string) =>
+  obj(Array.isArray(rules) ? rules.find((r) => ruleKey(String(obj(r).key ?? "")) === ruleKey(key)) : undefined)
+
+const text = (literal: string) => ({ literal })
+
+const management = (mc: Minecraft) => [
+  defineFunction({
+    name: "$mcServerState",
+    args: [arg.string().optional(), arg.string().optional()],
+    run: async (_ctx, server, property) =>
+      pick(await mc.manage("$mcServerState", server ?? "", "server/status"), property),
+  }),
+  defineFunction({
+    name: "$mcList",
+    args: [arg.string(), arg.enum(["allowlist", "bans", "operators", "players"]), arg.string().optional()],
+    run: async (_ctx, server, list, separator) => names(await mc.manage("$mcList", server, list), separator),
+  }),
+  defineFunction({
+    name: "$mcSetting",
+    args: [arg.string(), arg.enum(Object.keys(SETTINGS))],
+    run: async (_ctx, server, name) => mc.manage("$mcSetting", server, `serversettings/${name}`),
+  }),
+  defineFunction({
+    name: "$mcSetSetting",
+    tier: "admin",
+    args: [arg.string(), arg.enum(Object.keys(SETTINGS)), arg.string()],
+    run: async (_ctx, server, name, value) =>
+      mc.manage("$mcSetSetting", server, `serversettings/${name}/set`, [settingValue("$mcSetSetting", name, value)]),
+  }),
+  defineFunction({
+    name: "$mcGamerule",
+    args: [arg.string(), arg.string().optional()],
+    run: async (_ctx, server, key) => {
+      const rules = await mc.manage("$mcGamerule", server, "gamerules")
+      return key?.trim() ? ((rule(rules, key).value as Value | undefined) ?? null) : rules
+    },
+  }),
+  defineFunction({
+    name: "$mcSetGamerule",
+    tier: "admin",
+    args: [arg.string(), arg.string(), arg.string()],
+    run: async (_ctx, server, key, value) => {
+      const fn = "$mcSetGamerule"
+      const found = rule(await mc.manage(fn, server, "gamerules"), key)
+      if (typeof found.key !== "string") throw new DefeatError(`${fn}: the server has no game rule "${key}"`)
+      const typed =
+        found.type === "boolean"
+          ? flag(fn, found.key, value)
+          : found.type === "integer"
+            ? int(fn, found.key, value)
+            : value.trim()
+      const sent = typeof found.value === "string" ? String(typed) : typed
+      return (obj(await mc.manage(fn, server, "gamerules/update", [{ key: found.key, value: sent }])).value ??
+        null) as Value
+    },
+  }),
+  ...(
+    [
+      ["$mcAllow", "allowlist/add", true],
+      ["$mcDisallow", "allowlist/remove", false],
+      ["$mcPardon", "bans/remove", false],
+      ["$mcDeop", "operators/remove", false],
+    ] as const
+  ).map(([name, rpc, added]) =>
+    defineFunction({
+      name,
+      tier: "admin",
+      args: [arg.string(), arg.string()],
+      run: async (_ctx, server, who) => {
+        const p = player(name, who)
+        return listed(await mc.manage(name, server, rpc, [[p]]), p) === added
+      },
+    }),
+  ),
+  defineFunction({
+    name: "$mcBan",
+    tier: "admin",
+    args: [arg.string(), arg.string(), arg.string().optional(), arg.string().optional()],
+    run: async (_ctx, server, who, reason, duration) => {
+      const p = player("$mcBan", who)
+      const ban = { player: p, ...(reason?.trim() ? { reason } : {}), ...expires("$mcBan", duration) }
+      return listed(await mc.manage("$mcBan", server, "bans/add", [[ban]]), p)
+    },
+  }),
+  defineFunction({
+    name: "$mcBanIp",
+    tier: "admin",
+    args: [arg.string(), arg.string(), arg.string().optional(), arg.string().optional()],
+    run: async (_ctx, server, target, reason, duration) => {
+      const t = target.trim()
+      const who = isIP(t) ? { ip: t } : { player: player("$mcBanIp", t) }
+      const ban = { ...who, ...(reason?.trim() ? { reason } : {}), ...expires("$mcBanIp", duration) }
+      const list = await mc.manage("$mcBanIp", server, "ip_bans/add", [[ban]])
+      return "ip" in who ? Array.isArray(list) && list.some((e) => obj(e).ip === t) : Array.isArray(list)
+    },
+  }),
+  defineFunction({
+    name: "$mcPardonIp",
+    tier: "admin",
+    args: [arg.string(), arg.string()],
+    run: async (_ctx, server, ip) => {
+      const t = ip.trim()
+      if (!isIP(t)) throw new DefeatError(`$mcPardonIp: "${ip}" is not an IP address`)
+      const list = await mc.manage("$mcPardonIp", server, "ip_bans/remove", [[t]])
+      return Array.isArray(list) && !list.some((e) => obj(e).ip === t)
+    },
+  }),
+  defineFunction({
+    name: "$mcOp",
+    tier: "admin",
+    args: [arg.string(), arg.string(), arg.number().optional(), arg.bool().optional()],
+    run: async (_ctx, server, who, level, bypass) => {
+      if (level !== undefined && (!Number.isInteger(level) || level < 1 || level > 4))
+        throw new DefeatError(`$mcOp: the level must be 1 to 4, got ${level}`)
+      const p = player("$mcOp", who)
+      const op = {
+        player: p,
+        ...(level === undefined ? {} : { permissionLevel: level }),
+        ...(bypass === undefined ? {} : { bypassesPlayerLimit: bypass }),
+      }
+      return listed(await mc.manage("$mcOp", server, "operators/add", [[op]]), p)
+    },
+  }),
+  defineFunction({
+    name: "$mcKick",
+    tier: "admin",
+    args: [arg.string(), arg.string(), arg.string().optional()],
+    run: async (_ctx, server, who, reason) => {
+      const p = player("$mcKick", who)
+      const kick = { player: p, ...(reason?.trim() ? { message: text(reason) } : {}) }
+      return listed(await mc.manage("$mcKick", server, "players/kick", [[kick]]), p)
+    },
+  }),
+  defineFunction({
+    name: "$mcBroadcast",
+    tier: "admin",
+    args: [arg.string(), arg.string(), arg.bool().optional(), arg.string().optional().rest()],
+    run: async (_ctx, server, msg, overlay, to) => {
+      const players = to.flatMap((t) => t.split(",")).filter((t) => t.trim())
+      const body = {
+        message: text(msg),
+        overlay: overlay ?? false,
+        ...(players.length ? { receivingPlayers: players.map((t) => player("$mcBroadcast", t)) } : {}),
+      }
+      return (await mc.manage("$mcBroadcast", server, "server/system_message", [body])) === true
+    },
+  }),
+  defineFunction({
+    name: "$mcSave",
+    tier: "admin",
+    args: [arg.string(), arg.bool().optional()],
+    run: async (_ctx, server, flush) => (await mc.manage("$mcSave", server, "server/save", [flush ?? false])) === true,
+  }),
+  defineFunction({
+    name: "$mcStop",
+    tier: "admin",
+    args: [arg.string()],
+    run: async (_ctx, server) => (await mc.manage("$mcStop", server, "server/stop")) === true,
+  }),
+  defineFunction({
+    name: "$mcManage",
+    tier: "admin",
+    args: [arg.string(), arg.string(), arg.string().optional()],
+    run: async (_ctx, server, rpc, params) => {
+      let value: unknown
+      if (params !== undefined)
+        try {
+          value = JSON.parse(params)
+        } catch {
+          throw new DefeatError(`$mcManage: the parameter is not JSON`)
+        }
+      return mc.manage("$mcManage", server, rpc, params === undefined ? undefined : [value])
+    },
+  }),
+]
 
 const functions = (mc: Minecraft) => [
   ...(
@@ -407,6 +669,7 @@ const functions = (mc: Minecraft) => [
     args: [arg.string(), arg.string()],
     run: (_ctx, server, command) => mc.command("$mcRcon", server, command),
   }),
+  ...management(mc),
 ]
 
 export function defeatMinecraft(options: MinecraftOptions = {}): Extension & {
